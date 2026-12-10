@@ -1,13 +1,15 @@
 """`/status` HTML page."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from openlibrary.core import cache
 from openlibrary.fastapi.status import pages
 from openlibrary.plugins.openlibrary import status as status_module
+from openlibrary.solr.utils import SOLR_UPDATER_STATUS_KEY
 from openlibrary.utils.request_context import site
 
 DEV_MERGED_OUTPUT = """\
@@ -31,6 +33,7 @@ def client(site_page_app, monkeypatch) -> TestClient:
     monkeypatch.setattr(status_module, "status_info", {"Host": "ol-dev1"})
     monkeypatch.setattr(status_module, "get_dev_merged_status", lambda: status_module.DevMergedStatus.from_output(DEV_MERGED_OUTPUT))
     monkeypatch.setattr(status_module, "_load_testing_state", lambda: status_module.TestingState(last_deploy_at="", prs=[]))
+    monkeypatch.setattr(cache, "get_memcache", lambda: SimpleNamespace(get=lambda key: None))
 
     def current_user():
         user = site.get().get_user()
@@ -46,8 +49,8 @@ def test_maintainers_see_build_result_and_panel(client):
     assert "<title>Open Library server status | Open Library</title>" in html
     assert '<a href="https://github.com/internetarchive/openlibrary/pull/14668">#14668: &lt;b&gt;Bulk&lt;/b&gt; search</a>' in html
     assert "<code>origin master</code>" in html
-    assert html.count('<tr class="red">') == 1
-    assert "<td>ol-dev1</td>" in html
+    assert html.count("Merge failed") == 1
+    assert "<dt>Host</dt>" in html
     assert '<ol-testing-environment maintainer="true"' in html
 
 
@@ -66,7 +69,26 @@ def test_production_shows_only_system_info(client, monkeypatch):
 
     assert "Last Build Result" not in html
     assert "maintainers" not in html
-    assert "<td>ol-dev1</td>" in html
+    assert "<dt>Host</dt>" in html
+
+
+def test_status_page_says_how_far_behind_search_is(client, monkeypatch):
+    _saved_progress(monkeypatch, behind=timedelta(hours=3), last_seen=timedelta(seconds=30))
+
+    html = client.get("/status").text
+
+    assert '<ol-search-status variant="section"' in html
+    assert 'state="behind"' in html
+    assert 'transactions-left="250"' in html
+
+
+@pytest.mark.parametrize("local_dev", [True, False])
+def test_only_local_dev_shows_search_when_nothing_saved_progress(client, monkeypatch, local_dev):
+    monkeypatch.setattr("openlibrary.fastapi.status.get_ol_env", lambda: SimpleNamespace(LOCAL_DEV=local_dev))
+
+    html = client.get("/status").text
+
+    assert ('<ol-search-status variant="section" state="unknown"' in html) == local_dev
 
 
 def test_status_page_does_not_read_webpy_ctx(client, webpy_leftovers, fetch_concurrently):
@@ -93,3 +115,59 @@ def test_status_json_before_setup_has_null_fields(fastapi_client, monkeypatch):
     monkeypatch.setattr(status_module, "status_info", {})
 
     assert fastapi_client.get("/status.json").json() == {"software_version": None, "python_version": None, "host": None, "start_time": None}
+
+
+def _saved_progress(monkeypatch, behind: timedelta, last_seen: timedelta, backlog_shrink_rate: float | None = None) -> None:
+    now = datetime.now(UTC)
+    progress = {
+        "transaction": 1000,
+        "force_update": 0,
+        "indexed_through": (now - behind).isoformat(),
+        "latest_transaction": 1250,
+        "updated_at": (now - last_seen).isoformat(),
+        "backlog_shrink_rate": backlog_shrink_rate,
+    }
+    monkeypatch.setattr(cache, "get_memcache", lambda: SimpleNamespace(get=lambda key: progress if key == SOLR_UPDATER_STATUS_KEY else None))
+
+
+@pytest.mark.parametrize(
+    ("behind", "last_seen", "state"),
+    [
+        (timedelta(minutes=5), timedelta(seconds=30), "ok"),
+        (timedelta(hours=3), timedelta(seconds=30), "behind"),
+        (timedelta(minutes=5), timedelta(minutes=30), "stalled"),
+    ],
+)
+def test_search_status(fastapi_client, monkeypatch, behind, last_seen, state):
+    _saved_progress(monkeypatch, behind, last_seen)
+
+    body = fastapi_client.get("/search/status.json").json()
+
+    assert body["state"] == state
+    assert body["transactions_left"] == 250
+    assert abs(body["lag_seconds"] - behind.total_seconds()) < 5
+
+
+@pytest.mark.parametrize(("backlog_shrink_rate", "catch_up_in"), [(0.5, timedelta(seconds=500)), (-0.5, None), (None, None)])
+def test_search_status_estimates_when_search_catches_up(fastapi_client, monkeypatch, backlog_shrink_rate, catch_up_in):
+    _saved_progress(monkeypatch, timedelta(hours=3), timedelta(0), backlog_shrink_rate)
+
+    catch_up_at = fastapi_client.get("/search/status.json").json()["catch_up_at"]
+
+    if catch_up_in is None:
+        assert catch_up_at is None
+    else:
+        assert abs(datetime.fromisoformat(catch_up_at) - datetime.now(UTC) - catch_up_in) < timedelta(seconds=5)
+
+
+def test_search_status_before_the_updater_saves_anything(fastapi_client, monkeypatch):
+    monkeypatch.setattr(cache, "get_memcache", lambda: SimpleNamespace(get=lambda key: None))
+
+    assert fastapi_client.get("/search/status.json").json() == {
+        "state": "unknown",
+        "up_to_date_through": None,
+        "lag_seconds": None,
+        "transactions_left": None,
+        "updater_last_seen": None,
+        "catch_up_at": None,
+    }

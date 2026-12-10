@@ -15,11 +15,13 @@ from sentry_sdk import set_tag
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 import infogami
+from openlibrary.core import async_cache
 from openlibrary.core.env import get_deployment_name, get_ol_env
 from openlibrary.fastapi import proxy
 from openlibrary.fastapi.middleware.experiments import ABTestingMiddleware
 from openlibrary.fastapi.middleware.server_timing import add_server_timing
 from openlibrary.fastapi.shared.site_page import solr_unavailable_handler
+from openlibrary.settings import get_settings
 from openlibrary.utils import prometheus, prometheus_multiprocess, saturation_metrics, server_timing
 from openlibrary.utils.legacy_db import install_connection_recovery
 from openlibrary.utils.request_context import set_context_from_fastapi
@@ -247,6 +249,7 @@ def create_app() -> FastAPI | None:
         try:
             # We still call this even though we don't use it because of the side effects
             _load_legacy_wsgi()
+            async_cache.configure(get_settings().async_cache_url)
 
             global sentry
             if sentry is not None:

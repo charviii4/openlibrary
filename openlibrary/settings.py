@@ -61,6 +61,25 @@ class Settings(YamlFileSettings):
     ia_availability_api_v2_url: str = "https://archive.org/services/availability/"
     recaptcha_url: str = "https://www.google.com/recaptcha/api/siteverify"
 
+    # The async cache (openlibrary/core/async_cache.py) that FastAPI code uses, as a cashews URL. "mem://"
+    # keeps a small cache in each process; production points this at Valkey, e.g. "redis://ol-valkey:6379/".
+    async_cache_url: str = "mem://"
+    # Keep each cache.memoize(engine="memcache") entry with a string key, every cache.memcache_memoize entry and
+    # every cache.shared_cache() entry in async_cache_url's Valkey instead of memcached. Tuple keys follow the next setting,
+    # and everything stays on memcached while async_cache_url isn't a redis:// URL.
+    memoize_to_valkey: bool = False
+    # The same for tuple keys, e.g. ("d" + work.key, "e"). The Infobase edit hook deletes them, and they expire after an hour. So turn
+    # it on only where async_cache_url is a shared Valkey (under "mem://" an edit clears only its own process's copy), and
+    # only once every Infobase write runs in a process that has it on (in_process_writes), not in the Infobase service.
+    memoize_tuple_keys_to_valkey: bool = False
+    # Read Infobase's document cache (each document's JSON by key) from async_cache_url's Valkey instead of memcached.
+    # Writes still update memcached, so turning it off is safe at any time. See openlibrary/core/infobase_cache.py.
+    infobase_cache_to_valkey: bool = False
+
+    # Infobase writes run in-process, in web.py, FastAPI and scripts, instead of through the infobase service. This also
+    # stops the infobase service's write log and HTTP listeners; the Solr updater reads the transaction table.
+    in_process_writes: bool = True
+
     # Lets search requests override Solr query parameters, for debugging; off outside local dev.
     expose_solr_internals_params: bool = False
 
